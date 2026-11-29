@@ -519,4 +519,4 @@ And integrates with:
 
 - GitHub: [github.com/Bodhi8/pycausalsim](https://github.com/Bodhi8/pycausalsim)
 - Email: brian@vector1.ai
-- Website: [Vector1 AI](https://vector1.ai)
+- Website: [Vector1](https://vector1.ai), an agentic research lab with one human and many AI agents
