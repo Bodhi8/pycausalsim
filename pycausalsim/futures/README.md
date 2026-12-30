@@ -220,8 +220,9 @@ bt.summary(); bt.cases[label].summary()
 
 `examples/henry_hub_winter.py` forecasts Henry Hub natural gas for winter
 2026-27 from the NYMEX curve, with storage surprises as the causal channel,
-bundled EIA data, scenarios, a hedge-to-budget decision and a
-leave-one-winter-out backtest. A regression test pins its published numbers.
+scenarios, a hedge-to-budget decision and a leave-one-winter-out backtest. A
+regression test pins its published numbers. The backtest needs price files you
+download yourself, listed in `examples/data/henry_hub/README.md`.
 
 `examples/postlabor_futures.py` is the full model behind *Simulating the Note
 from the Future*: a fifteen-year post-labor transition with four policy levers,

@@ -434,7 +434,7 @@ pycausalsim/
 - `choice` priors, `Scenario.path` for step-by-step lever values, `RunResult.window` and window claims
 - `rolling_backtest` for pooled multi-origin backtests
 - Monthly and other non-annual horizons, named with `c.step` and `scm.steps`
-- A Henry Hub natural gas example with bundled EIA data and a regression test
+- A Henry Hub natural gas example with a regression test
 - NumPy 2 compatibility for uplift metrics, Python 3.10+, a single version source
 
 **Shipped in 0.2**

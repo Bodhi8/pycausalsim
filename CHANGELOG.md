@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Changed: Henry Hub example data
+- The spot and futures price files are no longer included, because EIA credits them to other
+  companies. The example runs from the published coefficients, with the same results. The
+  ten-winter backtest and its test run when you add the files yourself
+  (`examples/data/henry_hub/README.md`).
+
 ### Added: chat and agents
 - `pycausalsim.ai`: `ToolBox(simulator)` exposes the simulator as tools with JSON schemas
   (`brief`, `data_summary`, `get_graph`, `simulate_intervention`, `naive_effect`,

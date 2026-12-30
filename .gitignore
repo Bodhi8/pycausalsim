@@ -5,3 +5,7 @@ __pycache__/
 build/
 dist/
 claims_2026.jsonexample.log
+
+# Price files a reader adds for the Henry Hub example
+examples/data/henry_hub/spot.csv
+examples/data/henry_hub/c[1-4].csv
