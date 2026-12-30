@@ -409,7 +409,7 @@ def test_henry_hub_example_reproduces_published_numbers():
     import sys
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "examples"))
     from henry_hub_winter import (build, MARKET, POLAR_VORTEX, LNG_UPSIDE,
-                                  MONTHS, hedge_for_budget, winter_backtest)
+                                  MONTHS, hedge_for_budget)
 
     c = compare(build(), [MARKET, POLAR_VORTEX, LNG_UPSIDE], target="price")
     winter = c[MARKET.name].window("price", MONTHS[0], MONTHS[-1])
@@ -420,7 +420,19 @@ def test_henry_hub_example_reproduces_published_numbers():
     assert not c[POLAR_VORTEX.name].support.clean
     assert hedge_for_budget(c[MARKET.name])[0] == pytest.approx(0.65)
 
-    bt = winter_backtest()
+
+def test_henry_hub_backtest_reproduces_published_numbers():
+    import sys
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "examples"))
+    import henry_hub_winter as hh
+
+    if not hh.have_prices():
+        pytest.skip("needs the price files in examples/data/henry_hub/README.md")
+    calib, cum_range = hh.calibrate()
+    assert cum_range == pytest.approx(hh.PUBLISHED_RANGE)
+    for h, row in hh.PUBLISHED.items():
+        assert calib[h] == pytest.approx(row)
+    bt = hh.winter_backtest()
     assert len(bt.scores) == 40
     assert bt.coverage == pytest.approx(0.875, abs=0.03)
     assert bt.mape == pytest.approx(0.223, abs=0.01)

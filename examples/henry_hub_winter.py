@@ -27,11 +27,15 @@ The price response to storage is estimated from EIA data (winters 2014-15 to
 surprise. Weather is resampled whole-winter from the last twelve winters with
 `empirical_path`, so a cold December and an expensive February arrive together.
 
-Data (U.S. Energy Information Administration, public domain) ship in
-examples/data/henry_hub as year-by-month CSVs:
+The forecast runs as is. It needs examples/data/henry_hub/storage.csv (Lower 48
+working gas in underground storage, MMcf, from the U.S. Energy Information
+Administration) and the PUBLISHED coefficients below.
+
+To estimate the coefficients again and run the ten-winter backtest, add your own
+copies of the price series to the same folder. They are not included, because
+EIA credits them to other companies. See examples/data/henry_hub/README.md:
     spot.csv       Henry Hub spot price, monthly average (RNGWHHDm), $/MMBtu
     c1-c4.csv      NYMEX futures Contracts 1 to 4, monthly average (RNGC1m-RNGC4m)
-    storage.csv    Lower 48 working gas in underground storage, MMcf
 
     python examples/henry_hub_winter.py
 """
@@ -55,6 +59,21 @@ DAYS = {11: 30, 12: 31, 1: 31, 2: 28, 3: 31}
 MONTHS = [202611, 202612, 202701, 202702, 202703]
 CURVE = [2.640, 3.050, 3.506, 3.170, 2.504]
 
+# Output of calibrate() on the full price history, by months ahead.
+PUBLISHED = {
+    1: dict(const=-0.02854934775, const_se=0.01922116968,
+            beta=0.09690549307, beta_se=0.01245829195, sd=0.1374678687),
+    2: dict(const=-0.08389517248, const_se=0.02496094423,
+            beta=0.09065779448, beta_se=0.01199459767, sd=0.1745868712),
+    3: dict(const=-0.1212131136, const_se=0.03136621212,
+            beta=0.08538191196, beta_se=0.01352765712, sd=0.2129587717),
+    4: dict(const=-0.1448892744, const_se=0.03506484126,
+            beta=0.07349252805, beta_se=0.01328910337, sd=0.2379744768),
+    5: dict(const=-0.1685654352, const_se=0.04207780952,
+            beta=0.07349252805, beta_se=0.01594692404, sd=0.2629901819),
+}
+PUBLISHED_RANGE = (-432.5154, 574.69815)
+
 
 # --------------------------------------------------------------------- data
 def load(name):
@@ -63,6 +82,12 @@ def load(name):
     w["t"] = pd.PeriodIndex.from_fields(
         year=w["year"], month=w["m"].map(ABBR.index) + 1, freq="M")
     return w.dropna(subset=["v"]).set_index("t")["v"].sort_index()
+
+
+def have_prices():
+    """True when the reader has added the spot and futures files."""
+    return all(os.path.exists(os.path.join(DATA, f"{n}.csv"))
+               for n in ("spot", "c1", "c2", "c3", "c4"))
 
 
 def storage_surprise():
@@ -81,7 +106,14 @@ def storage_surprise():
 def calibrate(exclude_winter=None, horizons=4):
     """Per-horizon premium, storage slope and residual sd for winter months,
     plus the observed range of the cumulative surprise in Bcf.
-    `exclude_winter` (e.g. 2021 for 2021-22) supports leave-one-out tests."""
+    `exclude_winter` (e.g. 2021 for 2021-22) supports leave-one-out tests.
+    Without the price files, returns the PUBLISHED estimates."""
+    if not have_prices():
+        if exclude_winter is None and horizons == 4:
+            return PUBLISHED, PUBLISHED_RANGE
+        raise FileNotFoundError(
+            "This needs spot.csv and c1.csv to c4.csv. "
+            "See examples/data/henry_hub/README.md")
     spot, surp = load("spot"), storage_surprise()
     idx = spot.index
     calib, lo, hi = {}, np.inf, -np.inf
@@ -245,4 +277,8 @@ if __name__ == "__main__":
     print()
     print(cmp.falsifiable_claims(scenario=MARKET.name))
     print()
-    print(winter_backtest().summary())
+    if have_prices():
+        print(winter_backtest().summary())
+    else:
+        print("Backtest skipped: it needs the price files described in "
+              "examples/data/henry_hub/README.md")
