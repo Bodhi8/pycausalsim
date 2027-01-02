@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### Added: BOSS, and a benchmark on larger graphs
+- `discover(method="boss")`: best order score search (Andrews et al., 2023), which searches
+  over causal orders instead of single edges, then runs GES's backward phase. It respects
+  `tiers` and `target`. Options: `restarts` (default 5) and `ebic_gamma` (default 0.5).
+- `benchmarks/larger_graphs.py` grades every method on random graphs of 5 to 20 variables and on
+  the protein data of Sachs et al. (2005). Over 210 graphs with Gaussian noise, BOSS gets 2.3 connections per graph wrong, against 17.3 for GES and 15.6 for PC.
+- `discover(method="ges", ebic_gamma=...)`: the extended BIC, which asks for more evidence per
+  edge the more variables there are. The default, 0, is the BIC as before.
+- `discover(method="pc", colliders="max_p")`: orients edges by the clearest independence
+  rather than the first one found (Ramsey, 2016). The default is unchanged.
+
+### Changed: LiNGAM drops weak edges by extended BIC
+- Keeping every coefficient significant at 1% added false edges as variables were added. Errors
+  per graph on the non-Gaussian graphs of the new benchmark go from 1.22 to 0.49.
+  `prune="test"` gives the previous behaviour, and `alpha` now applies only there.
+
+### Known limits
+- On the Sachs protein data BOSS finds 14 of the 17 known edges and adds 23 that are not in the
+  consensus network. No method here does well on it. All of them assume linear relationships.
+
 ### Changed: Henry Hub example data
 - The spot and futures price files are no longer included, because EIA credits them to other
   companies. The example runs from the published coefficients, with the same results. The
