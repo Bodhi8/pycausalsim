@@ -29,7 +29,7 @@ from pycausalsim.discovery import (
     CausalDiscovery, _PDAG, _cpdag_from_dag, is_dag, undirected_edges,
 )
 
-CLASS_METHODS = ["pc", "ges", "hybrid"]
+CLASS_METHODS = ["pc", "ges", "boss", "hybrid"]
 
 
 def _noise(rng, n, kind):
@@ -157,7 +157,9 @@ def _random_cases(count, d=5, p=0.4, n=5000):
         yield names, parents, _sample(names, order, parents, n, rng)
 
 
-@pytest.mark.parametrize("method,kw", [("pc", {"alpha": 0.01}), ("ges", {}), ("hybrid", {"alpha": 0.01})])
+@pytest.mark.parametrize("method,kw", [("pc", {"alpha": 0.01}), ("ges", {}), ("boss", {}),
+                                       ("pc", {"alpha": 0.01, "colliders": "max_p"}),
+                                       ("hybrid", {"alpha": 0.01})])
 def test_random_graphs_recover_the_true_equivalence_class(method, kw):
     exact, wrong_marks, wrong_arrows, arrows = 0, 0, 0, 0
     cases = list(_random_cases(12))
@@ -197,6 +199,74 @@ def test_ges_matches_the_reference_implementation():
         assert _edges(_discover(df, "ges")) == reference
 
 
+def _dense_case(seed, d=12, neighbours=4, n=1000):
+    """Dense graph with signed effects, every variable scaled to unit variance."""
+    rng = np.random.default_rng(seed)
+    order, names = rng.permutation(d), [f"v{i}" for i in range(d)]
+    parents = {v: [] for v in names}
+    for i, j in combinations(range(d), 2):
+        if rng.random() < neighbours / (d - 1):
+            parents[names[order[j]]].append(names[order[i]])
+    X = {}
+    for k in order:
+        v = names[k]
+        X[v] = sum(rng.choice([-1, 1]) * rng.uniform(0.5, 1.5) * X[q] for q in parents[v]) + rng.normal(size=n)
+        X[v] = X[v] / X[v].std()
+    return names, parents, pd.DataFrame(X)[names]
+
+
+def test_boss_beats_ges_on_dense_graphs():
+    wrong = {"ges": 0, "boss": 0}
+    for seed in range(6):
+        names, parents, df = _dense_case(seed)
+        truth = _edges(_cpdag_from_dag(names, parents).to_graph())
+        for method in wrong:
+            wrong[method] += len(_edges(_discover(df, method)) ^ truth)
+    assert wrong["boss"] < 0.5 * wrong["ges"]
+
+
+def test_boss_score_matches_a_direct_regression():
+    """The search updates its regressions in place; the graph it returns must score at least
+    as well as the true one under the scorer used elsewhere, which solves each from scratch."""
+    for seed in range(4):
+        names, parents, df = _dense_case(seed, d=8, neighbours=3)
+        score = CausalDiscovery._bic_scorer(df, 0.5)
+        graph = _discover(df, "boss")
+        g = _PDAG(names)
+        for a, b in _edges(graph):
+            g.add_edge(a, b)
+        g.arrows = set(_directed(graph))
+        dag = CausalDiscovery._consistent_extension(g)
+        assert dag is not None
+        assert sum(score(v, ps) for v, ps in dag.items()) >= sum(score(v, ps) for v, ps in parents.items()) - 1e-6
+
+
+def test_boss_handles_a_duplicated_variable():
+    df, _ = _make("chain", n=500)
+    graph = _discover(df.assign(copy=df["a"]), "boss")
+    assert set(graph) == {"a", "b", "c", "copy"}
+
+
+def test_extended_bic_asks_for_more_evidence():
+    """Unrelated variables: every edge found is false."""
+    false = {0.0: 0, 1.0: 0}
+    for seed in range(8):
+        rng = np.random.default_rng(seed)
+        df = pd.DataFrame(rng.normal(size=(200, 12)), columns=[f"v{i}" for i in range(12)])
+        for gamma in false:
+            false[gamma] += len(undirected_edges(_discover(df, "ges", ebic_gamma=gamma))) \
+                + len(_directed(_discover(df, "ges", ebic_gamma=gamma)))
+    assert false[1.0] < 0.5 * false[0.0]
+
+
+def test_new_options_reject_bad_values():
+    df, _ = _make("chain", n=200)
+    for method, kw in [("pc", {"colliders": "x"}), ("lingam", {"prune": "x"}), ("boss", {"restarts": 0}),
+                       ("boss", {"ebic_gamma": -1}), ("ges", {"ebic_gamma": float("nan")})]:
+        with pytest.raises(ValueError, match=next(iter(kw))):
+            _discover(df, method, **kw)
+
+
 # ---------------------------------------------------------------------------
 # LiNGAM
 # ---------------------------------------------------------------------------
@@ -209,6 +279,13 @@ def test_ges_matches_the_reference_implementation():
 def test_lingam_recovers_direction_from_non_gaussian_noise(shape, columns):
     df, truth = _make(shape, kind="uniform", columns=columns)
     assert _edges(_discover(df, "lingam")) == truth
+
+
+def test_lingam_adds_few_false_edges_with_many_variables():
+    rng = np.random.default_rng(3)
+    df = pd.DataFrame(rng.uniform(-1, 1, (1000, 15)), columns=[f"v{i}" for i in range(15)])
+    assert len(_edges(_discover(df, "lingam"))) <= 1
+    assert len(_edges(_discover(df, "lingam", prune="test", alpha=0.05))) > 1
 
 
 def test_lingam_warns_when_noise_is_gaussian():
@@ -318,7 +395,7 @@ def test_tiers_must_name_columns():
         _discover(df, "pc", tiers={"z": 0})
 
 
-@pytest.mark.parametrize("method", ["pc", "ges", "hybrid"])
+@pytest.mark.parametrize("method", CLASS_METHODS)
 def test_declared_outcome_is_never_made_a_cause(method):
     """When two paths from s to y cancel, s and y look independent and the data
     alone point to the collider s -> m <- y. Declaring y as the outcome rules

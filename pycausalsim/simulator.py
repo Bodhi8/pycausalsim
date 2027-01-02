@@ -130,7 +130,7 @@ class CausalSimulator:
         Parameters
         ----------
         method : str
-            Discovery method: 'pc', 'ges', 'fges', 'lingam', 'notears', 'hybrid'
+            Discovery method: 'pc', 'ges', 'fges', 'boss', 'lingam', 'notears', 'hybrid'
         **kwargs
             Additional arguments passed to the discovery method
             

@@ -18,6 +18,7 @@ Methods
 -------
 - ``pc``       constraint-based (PC-stable with Fisher-z tests of partial correlation)
 - ``ges``      score-based (greedy equivalence search with the BIC score; alias ``fges``)
+- ``boss``     permutation-based (best order score search, then GES's backward phase)
 - ``hybrid``   the GES graph without the edges that PC's independence tests reject
 - ``lingam``   DirectLiNGAM, for linear models with non-Gaussian noise
 - ``notears``  linear NOTEARS (continuous optimization with an acyclicity constraint)
@@ -29,7 +30,7 @@ Every method returns ``{variable: [its direct causes]}``.
 
 Observational data often cannot tell which way an edge points: ``a -> b -> c``,
 ``a <- b <- c`` and ``a <- b -> c`` imply exactly the same independencies. ``pc``,
-``ges`` and ``hybrid`` therefore return the *equivalence class* of graphs. An edge
+``ges``, ``boss`` and ``hybrid`` therefore return the *equivalence class* of graphs. An edge
 whose direction the data do determine is listed once. An edge whose direction they
 do not determine is listed **in both directions** (each variable appears among the
 other's causes); :func:`undirected_edges` lists them. Earlier versions guessed a
@@ -240,7 +241,7 @@ class CausalDiscovery:
         data : pd.DataFrame
             The observational data, numeric, one column per variable
         method : str
-            'pc', 'ges' (alias 'fges'), 'hybrid', 'lingam', 'notears' or
+            'pc', 'ges' (alias 'fges'), 'boss', 'hybrid', 'lingam', 'notears' or
             'correlation'
         target : str, optional
             The outcome variable. It is taken to be an effect, not a cause: every
@@ -255,12 +256,13 @@ class CausalDiscovery:
         **kwargs
             Method-specific arguments: ``alpha`` (pc, hybrid, lingam),
             ``max_cond_size`` (pc, hybrid), ``max_parents`` (ges, hybrid),
+            ``colliders`` (pc), ``restarts`` (boss), ``ebic_gamma`` (ges, boss), ``prune`` (lingam),
             ``lambda1`` and ``w_threshold`` (notears), ``threshold`` (correlation)
 
         Returns
         -------
         dict
-            ``{variable: [direct causes]}``. For 'pc', 'ges' and 'hybrid' an
+            ``{variable: [direct causes]}``. For 'pc', 'ges', 'boss' and 'hybrid' an
             undetermined edge appears in both directions; see the module
             docstring and :func:`undirected_edges`.
         """
@@ -268,6 +270,7 @@ class CausalDiscovery:
             'pc': self._pc_algorithm,
             'ges': self._ges_algorithm,
             'fges': self._ges_algorithm,
+            'boss': self._boss_algorithm,
             'lingam': self._lingam_algorithm,
             'notears': self._notears_algorithm,
             'hybrid': self._hybrid_algorithm,
@@ -317,9 +320,9 @@ class CausalDiscovery:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _independent(corr: np.ndarray, n: int, i: int, j: int, cond: Tuple[int, ...],
-                     alpha: float) -> bool:
-        """Fisher-z test of the partial correlation of i and j given ``cond``."""
+    def _p_value(corr: np.ndarray, n: int, i: int, j: int, cond: Tuple[int, ...]) -> float:
+        """Fisher-z test of the partial correlation of i and j given ``cond``.
+        Zero where there is not enough data to claim independence."""
         idx = [i, j, *cond]
         sub = corr[np.ix_(idx, idx)]
         try:
@@ -327,14 +330,16 @@ class CausalDiscovery:
         except np.linalg.LinAlgError:
             prec = np.linalg.pinv(sub)
         denom = prec[0, 0] * prec[1, 1]
-        if denom <= 0:
-            return False
-        r = float(np.clip(-prec[0, 1] / np.sqrt(denom), -0.999999, 0.999999))
         dof = n - len(cond) - 3
-        if dof <= 0:
-            return False          # not enough data to claim independence
-        z = np.arctanh(r) * np.sqrt(dof)
-        return bool(2 * stats.norm.sf(abs(z)) > alpha)
+        if denom <= 0 or dof <= 0:
+            return 0.0
+        r = float(np.clip(-prec[0, 1] / np.sqrt(denom), -0.999999, 0.999999))
+        return float(2 * stats.norm.sf(abs(np.arctanh(r)) * np.sqrt(dof)))
+
+    @classmethod
+    def _independent(cls, corr: np.ndarray, n: int, i: int, j: int, cond: Tuple[int, ...],
+                     alpha: float) -> bool:
+        return cls._p_value(corr, n, i, j, cond) > alpha
 
     def _skeleton(
         self,
@@ -385,6 +390,7 @@ class CausalDiscovery:
         tiers: Optional[Dict[str, int]] = None,
         alpha: float = 0.05,
         max_cond_size: Optional[int] = None,
+        colliders: str = 'sepset',
         **kwargs
     ) -> Graph:
         """
@@ -398,10 +404,22 @@ class CausalDiscovery:
         3. Orient whatever follows from that (Meek's rules).
 
         Edges that remain undetermined are returned in both directions.
+
+        ``colliders='max_p'`` replaces step 2 with the rule of Ramsey (2016): of all
+        the sets that could separate x from z, use the one with the largest
+        p-value, and settle conflicts in favour of the clearest independence. It
+        does more tests, and a single mistaken one matters less.
         """
+        if colliders not in ('sepset', 'max_p'):
+            raise ValueError("colliders must be 'sepset' or 'max_p'")
         tiers = tiers or {}
         g, sepset = self._skeleton(data, alpha, max_cond_size)
         g.apply_tiers(tiers)
+
+        if colliders == 'max_p':
+            self._orient_max_p(g, data, max_cond_size)
+            g.apply_meek_rules()
+            return g.to_graph()
 
         # Colliders. A proposed orientation that contradicts another one, or the
         # tiers, is dropped: conflicting evidence is treated as no evidence.
@@ -420,20 +438,67 @@ class CausalDiscovery:
         g.apply_meek_rules()
         return g.to_graph()
 
+    def _orient_max_p(self, g: _PDAG, data: pd.DataFrame, max_cond_size: Optional[int]) -> None:
+        index = {v: k for k, v in enumerate(g.variables)}
+        corr = np.corrcoef(data.to_numpy(dtype=float), rowvar=False)
+        n = len(data)
+        best: Dict[FrozenSet[str], Tuple[float, Tuple[str, ...]]] = {}
+
+        def clearest(x: str, z: str) -> Tuple[float, Tuple[str, ...]]:
+            pair = frozenset((x, z))
+            if pair not in best:
+                found: Tuple[float, Tuple[str, ...]] = (-1.0, ())
+                tried = set()
+                for side, other in ((x, z), (z, x)):
+                    pool = sorted(g.adj[side] - {other}, key=index.get)
+                    limit = len(pool) if max_cond_size is None else min(max_cond_size, len(pool))
+                    for size in range(limit + 1):
+                        for cond in combinations(pool, size):
+                            if cond in tried:
+                                continue
+                            tried.add(cond)
+                            p = self._p_value(corr, n, index[x], index[z],
+                                              tuple(index[c] for c in cond))
+                            if p > found[0]:
+                                found = (p, cond)
+                best[pair] = found
+            return best[pair]
+
+        triples = []
+        for y in g.variables:
+            for x, z in combinations(sorted(g.adj[y], key=index.get), 2):
+                if not g.adjacent(x, z):
+                    p, cond = clearest(x, z)
+                    if y not in cond:
+                        triples.append((-p, x, y, z))
+        for _, x, y, z in sorted(triples, key=lambda t: (t[0], index[t[1]], index[t[2]], index[t[3]])):
+            if not g.directed(y, x) and not g.directed(y, z):
+                g.orient(x, y)
+                g.orient(z, y)
+
     # ------------------------------------------------------------------
     # Score-based search (GES)
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _bic_scorer(data: pd.DataFrame):
+    def _check_gamma(gamma: float) -> float:
+        if not np.isfinite(gamma) or gamma < 0:
+            raise ValueError("ebic_gamma must be zero or more")
+        return float(gamma)
+
+    @staticmethod
+    def _bic_scorer(data: pd.DataFrame, gamma: float = 0.0):
         """Local BIC score of a variable given a parent set, for a linear
-        Gaussian model. Higher is better."""
+        Gaussian model. Higher is better. ``gamma`` above zero gives the extended
+        BIC (Foygel and Drton, 2010), which charges more per parent the more
+        variables there are to choose from."""
         variables = list(data.columns)
         index = {v: k for k, v in enumerate(variables)}
         X = data.to_numpy(dtype=float)
         X = X - X.mean(axis=0)
         n = len(X)
         cov = X.T @ X / n
+        charge = 0.5 * np.log(n) + gamma * np.log(len(variables))
         cache: Dict[Tuple[int, Tuple[int, ...]], float] = {}
 
         def local(child: str, parents) -> float:
@@ -447,7 +512,7 @@ class CausalDiscovery:
                     spc = cov[np.ix_(ps, [c])]
                     var = var - (spc.T @ np.linalg.solve(spp + 1e-12 * np.eye(len(ps)), spc)).item()
                 var = max(var, 1e-12)
-                cache[key] = -0.5 * n * np.log(var) - 0.5 * np.log(n) * (len(ps) + 1)
+                cache[key] = -0.5 * n * np.log(var) - charge * len(ps) - 0.5 * np.log(n)
             return cache[key]
 
         return local
@@ -481,7 +546,9 @@ class CausalDiscovery:
         self,
         data: pd.DataFrame,
         tiers: Optional[Dict[str, int]] = None,
-        max_parents: Optional[int] = None
+        max_parents: Optional[int] = None,
+        start: Optional[_PDAG] = None,
+        ebic_gamma: float = 0.0
     ) -> _PDAG:
         """Greedy equivalence search (Chickering, 2002).
 
@@ -494,10 +561,12 @@ class CausalDiscovery:
         member that respects the ordering; the ordering is then applied to the
         class before the next step, so the knowledge shapes the search instead
         of being imposed on its result.
+
+        With ``start``, only the backward phase runs, from that graph.
         """
         variables = list(data.columns)
-        local = self._bic_scorer(data)
-        g = _PDAG(variables)
+        local = self._bic_scorer(data, self._check_gamma(ebic_gamma))
+        g = _PDAG(variables) if start is None else start
         tiers = tiers or {}
 
         def tier(v: str) -> int:
@@ -548,7 +617,7 @@ class CausalDiscovery:
             return c
 
         # Forward phase
-        while True:
+        while start is None:
             best_gain, best_graph = 1e-9, None
             for x in variables:
                 for y in variables:
@@ -622,15 +691,135 @@ class CausalDiscovery:
         data: pd.DataFrame,
         tiers: Optional[Dict[str, int]] = None,
         max_parents: Optional[int] = None,
+        ebic_gamma: float = 0.0,
         **kwargs
     ) -> Graph:
         """
         Greedy equivalence search with the BIC score of a linear Gaussian model.
 
         Returns the equivalence class: edges whose direction the score cannot
-        distinguish come back in both directions.
+        distinguish come back in both directions. ``ebic_gamma`` above zero asks
+        for stronger evidence per edge the more variables there are.
         """
-        return self._ges_search(data, tiers=tiers, max_parents=max_parents).to_graph()
+        return self._ges_search(data, tiers=tiers, max_parents=max_parents,
+                                ebic_gamma=ebic_gamma).to_graph()
+
+    # ------------------------------------------------------------------
+    # Permutation search (BOSS)
+    # ------------------------------------------------------------------
+
+    def _boss_algorithm(
+        self,
+        data: pd.DataFrame,
+        tiers: Optional[Dict[str, int]] = None,
+        restarts: int = 5,
+        ebic_gamma: float = 0.5,
+        **kwargs
+    ) -> Graph:
+        """
+        Best order score search (Andrews et al., 2023).
+
+        Given a causal order, the best parents of each variable are a subset of
+        those before it, found by adding and then removing variables while the
+        score improves. The search moves one variable at a time to its best
+        place in the order until no move helps, then runs GES's backward phase on
+        the result. It starts from ``restarts`` different orders and keeps the best
+        score. Returns the equivalence class.
+
+        The score is the extended BIC. With plain BIC (``ebic_gamma=0``) the chance
+        of a false edge grows with the number of variables searched over.
+
+        Stronger than 'ges' on graphs where variables have many causes, which is
+        where greedy search over edges adds ones that are not there.
+        """
+        variables = list(data.columns)
+        tiers = tiers or {}
+        d, n = len(variables), len(data)
+        if int(restarts) < 1:
+            raise ValueError("restarts must be at least 1")
+        tier = [tiers.get(v, 0) for v in variables]
+        corr = np.corrcoef(data.to_numpy(dtype=float), rowvar=False)
+        penalty = 0.5 * np.log(n) + self._check_gamma(ebic_gamma) * np.log(d)
+        cache: Dict[Tuple[int, FrozenSet[int]], Tuple[float, FrozenSet[int]]] = {}
+
+        def sweep(S: np.ndarray, k: int) -> np.ndarray:
+            """Regress everything on variable k (or undo that, if already done)."""
+            row = S[k] / S[k, k]
+            out = S - np.outer(S[:, k], row)
+            out[k], out[:, k] = row, row
+            out[k, k] = -1.0 / S[k, k]
+            return out
+
+        def best_parents(child: int, before: FrozenSet[int]) -> Tuple[float, FrozenSet[int]]:
+            """Grow then shrink the parent set of ``child`` within ``before``."""
+            key = (child, before)
+            if key in cache:
+                return cache[key]
+            S, chosen, pool = corr.copy(), [], sorted(before)
+            while pool:
+                idx = np.array(pool)
+                var = S[idx, idx]
+                # A variable that the chosen ones already determine adds nothing.
+                share = np.where(var > 1e-9, S[idx, child] ** 2 / np.maximum(var, 1e-12), 0.0)
+                left = np.maximum(1 - share / max(S[child, child], 1e-12), 1e-12)
+                gain = -0.5 * n * np.log(left) - penalty
+                k = int(np.argmax(gain))
+                if gain[k] <= 1e-9:
+                    break
+                chosen.append(pool.pop(k))
+                S = sweep(S, chosen[-1])
+            while chosen:
+                idx = np.array(chosen)
+                # Undoing a sweep raises the residual variance by coefficient^2 / precision.
+                worse = S[child, child] + S[idx, child] ** 2 / -S[idx, idx]
+                gain = penalty - 0.5 * n * np.log(worse / max(S[child, child], 1e-12))
+                k = int(np.argmax(gain))
+                if gain[k] <= 1e-9:
+                    break
+                S = sweep(S, chosen.pop(k))
+            score = -0.5 * n * np.log(max(S[child, child], 1e-12)) - penalty * len(chosen)
+            cache[key] = (score, frozenset(chosen))
+            return cache[key]
+
+        def improve(order: List[int]) -> Tuple[float, List[int]]:
+            total = sum(best_parents(v, frozenset(order[:i]))[0] for i, v in enumerate(order))
+            moved = True
+            while moved:
+                moved = False
+                for v in sorted(order, key=order.index):
+                    rest = [u for u in order if u != v]
+                    # Score of the others before and after the place v is put, and of v there.
+                    without = [best_parents(u, frozenset(rest[:i]))[0] for i, u in enumerate(rest)]
+                    with_v = [best_parents(u, frozenset(rest[:i]) | {v})[0] for i, u in enumerate(rest)]
+                    head = np.concatenate([[0.0], np.cumsum(without)])
+                    tail = np.concatenate([np.cumsum(with_v[::-1])[::-1], [0.0]])
+                    own = np.array([best_parents(v, frozenset(rest[:i]))[0] for i in range(d)])
+                    score = head + tail + own
+                    lo = sum(tier[u] < tier[v] for u in rest)
+                    hi = lo + sum(tier[u] == tier[v] for u in rest)
+                    place = lo + int(np.argmax(score[lo:hi + 1]))
+                    if score[place] > total + 1e-7:
+                        order = rest[:place] + [v] + rest[place:]
+                        total, moved = float(score[place]), True
+            return total, order
+
+        rng = np.random.default_rng(0 if self.random_state is None else self.random_state)
+        # Starting orders are drawn by column name, so column order does not matter.
+        by_name = sorted(range(d), key=lambda k: str(variables[k]))
+        best_total, best_order = -np.inf, by_name
+        for attempt in range(int(restarts)):
+            first = by_name if attempt == 0 else [by_name[k] for k in rng.permutation(d)]
+            total, order = improve(sorted(first, key=lambda k: tier[k]))
+            if total > best_total + 1e-7:
+                best_total, best_order = total, order
+
+        dag = {variables[v]: {variables[p] for p in best_parents(v, frozenset(best_order[:i]))[1]}
+               for i, v in enumerate(best_order)}
+        g = _cpdag_from_dag(variables, dag)
+        if tiers:
+            g.apply_tiers(tiers)
+            g.apply_meek_rules()
+        return self._ges_search(data, tiers=tiers, start=g, ebic_gamma=ebic_gamma).to_graph()
 
     def _hybrid_algorithm(
         self,
@@ -690,11 +879,30 @@ class CausalDiscovery:
                      - k1 * (np.mean(np.log(np.cosh(u))) - gamma) ** 2
                      - k2 * (np.mean(u * np.exp(-u ** 2 / 2))) ** 2)
 
+    @staticmethod
+    def _backward_bic(X: np.ndarray, child: int, preds: List[int], gamma: float = 0.5) -> List[int]:
+        """Drop the weakest predictor while the extended BIC improves."""
+        n, d = X.shape
+        charge = np.log(n) + 2 * gamma * np.log(d)
+        keep = list(preds)
+        while keep:
+            Z = X[:, keep]
+            inv = np.linalg.pinv(Z.T @ Z)
+            beta = inv @ (Z.T @ X[:, child])
+            rss = max(float(np.sum((X[:, child] - Z @ beta) ** 2)), 1e-12)
+            rise = n * np.log1p(beta ** 2 / np.clip(np.diag(inv), 1e-300, None) / rss)
+            k = int(np.argmin(rise))
+            if rise[k] >= charge:
+                break
+            keep.pop(k)
+        return keep
+
     def _lingam_algorithm(
         self,
         data: pd.DataFrame,
         tiers: Optional[Dict[str, int]] = None,
         alpha: float = 0.01,
+        prune: str = 'bic',
         **kwargs
     ) -> Graph:
         """
@@ -704,13 +912,19 @@ class CausalDiscovery:
         residual of its effect regressed on it, but not the other way round.
         The algorithm repeatedly finds the variable most independent of all its
         residuals, places it next in the causal order, and removes its
-        influence from the rest. Edges are then kept where a variable's
-        coefficient on an earlier one is significant at ``alpha``.
+        influence from the rest.
+
+        Each variable's causes are then chosen among the earlier ones.
+        ``prune='bic'`` drops the weakest, one at a time, while the extended BIC
+        improves. ``prune='test'`` keeps every coefficient significant at
+        ``alpha``; its false edges grow with the square of the number of variables.
 
         The direction of an edge is identified only through non-Gaussianity. If
         the noise looks Gaussian a warning is raised and the directions should
         not be relied on.
         """
+        if prune not in ('bic', 'test'):
+            raise ValueError("prune must be 'bic' or 'test'")
         variables = list(data.columns)
         X = data.to_numpy(dtype=float)
         X = X - X.mean(axis=0)
@@ -763,7 +977,11 @@ class CausalDiscovery:
             cov = sigma2 * np.linalg.pinv(Z.T @ Z)
             se = np.sqrt(np.clip(np.diag(cov), 1e-300, None))
             p = 2 * stats.t.sf(np.abs(beta / se), max(dof, 1))
-            graph[variables[child]] = [variables[q] for q, pv in zip(preds, p) if pv < alpha]
+            if prune == 'test':
+                keep = [q for q, pv in zip(preds, p) if pv < alpha]
+            else:
+                keep = self._backward_bic(X, child, preds)
+            graph[variables[child]] = [variables[q] for q in keep]
 
         gaussian = [variables[k] for k, r in residuals.items()
                     if stats.jarque_bera(r).pvalue > 0.05]

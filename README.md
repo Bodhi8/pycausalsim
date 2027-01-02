@@ -50,11 +50,12 @@ drivers = simulator.rank_drivers()
 
 - **Constraint-based**: PC (PC-stable, Fisher-z tests)
 - **Score-based**: GES with the BIC score (`"fges"` is accepted as an alias for the same search)
+- **Permutation-based**: BOSS, a search over causal orders; the most accurate here on dense graphs
 - **Functional**: DirectLiNGAM, for linear models with non-Gaussian noise
 - **Continuous optimization**: linear NOTEARS
 - **Hybrid**: the GES graph without the edges PC's independence tests reject
 
-PC, GES and hybrid return an equivalence class: an edge whose direction the data
+PC, GES, BOSS and hybrid return an equivalence class: an edge whose direction the data
 cannot determine is listed in both directions instead of being guessed. What you
 know about ordering settles more of them:
 
@@ -81,6 +82,11 @@ uses only the public API, so any release can be run through it. On 12 random fiv
 graphs, 0.7.0 recovers the exact equivalence class 10 times with PC, 11 with GES and 11
 with hybrid, against 1, 2 and 0 for 0.6.0. Full results, including attribution, are in
 [`benchmarks/results/known_answers.md`](benchmarks/results/known_answers.md).
+
+[`benchmarks/larger_graphs.py`](benchmarks/larger_graphs.py) runs the same kind of test on 210
+graphs of 5 to 20 variables. BOSS gets 2.3 connections per graph wrong there, against 17.3 for
+GES and 15.6 for PC. On real protein data, where relationships are not linear, it does no better
+than they do.
 
 ### 3. Structural Causal Models (SCM)
 
